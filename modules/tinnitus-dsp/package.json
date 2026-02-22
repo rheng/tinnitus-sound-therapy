@@ -1,0 +1,21 @@
+{
+  "name": "tinnitus-dsp",
+  "version": "1.0.0",
+  "description": "Native real-time DSP module for tinnitus de-correlation playback",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "sideEffects": false,
+  "keywords": [
+    "react-native",
+    "expo",
+    "audio",
+    "dsp"
+  ],
+  "author": "rheng",
+  "license": "MIT",
+  "peerDependencies": {
+    "expo": "*",
+    "react": "*",
+    "react-native": "*"
+  }
+}

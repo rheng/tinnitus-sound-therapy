@@ -1,0 +1,15 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["TinnitusDspModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.tinnitusdsp.TinnitusDspModule"],
+    "publication": {
+      "groupId": "com.rheng.tinnitus",
+      "artifactId": "tinnitus-dsp",
+      "version": "1.0.0",
+      "repository": "local-maven-repo"
+    }
+  }
+}

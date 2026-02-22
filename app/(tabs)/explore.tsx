@@ -1,112 +1,91 @@
-import { Image } from 'expo-image';
-import { Platform, StyleSheet } from 'react-native';
+import { ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { Collapsible } from '@/components/ui/collapsible';
-import { ExternalLink } from '@/components/external-link';
-import ParallaxScrollView from '@/components/parallax-scroll-view';
-import { ThemedText } from '@/components/themed-text';
-import { ThemedView } from '@/components/themed-view';
-import { IconSymbol } from '@/components/ui/icon-symbol';
-import { Fonts } from '@/constants/theme';
-
-export default function TabTwoScreen() {
+export default function ResearchScreen() {
   return (
-    <ParallaxScrollView
-      headerBackgroundColor={{ light: '#D0D0D0', dark: '#353636' }}
-      headerImage={
-        <IconSymbol
-          size={310}
-          color="#808080"
-          name="chevron.left.forwardslash.chevron.right"
-          style={styles.headerImage}
-        />
-      }>
-      <ThemedView style={styles.titleContainer}>
-        <ThemedText
-          type="title"
-          style={{
-            fontFamily: Fonts.rounded,
-          }}>
-          Explore
-        </ThemedText>
-      </ThemedView>
-      <ThemedText>This app includes example code to help you get started.</ThemedText>
-      <Collapsible title="File-based routing">
-        <ThemedText>
-          This app has two screens:{' '}
-          <ThemedText type="defaultSemiBold">app/(tabs)/index.tsx</ThemedText> and{' '}
-          <ThemedText type="defaultSemiBold">app/(tabs)/explore.tsx</ThemedText>
-        </ThemedText>
-        <ThemedText>
-          The layout file in <ThemedText type="defaultSemiBold">app/(tabs)/_layout.tsx</ThemedText>{' '}
-          sets up the tab navigator.
-        </ThemedText>
-        <ExternalLink href="https://docs.expo.dev/router/introduction">
-          <ThemedText type="link">Learn more</ThemedText>
-        </ExternalLink>
-      </Collapsible>
-      <Collapsible title="Android, iOS, and web support">
-        <ThemedText>
-          You can open this project on Android, iOS, and the web. To open the web version, press{' '}
-          <ThemedText type="defaultSemiBold">w</ThemedText> in the terminal running this project.
-        </ThemedText>
-      </Collapsible>
-      <Collapsible title="Images">
-        <ThemedText>
-          For static images, you can use the <ThemedText type="defaultSemiBold">@2x</ThemedText> and{' '}
-          <ThemedText type="defaultSemiBold">@3x</ThemedText> suffixes to provide files for
-          different screen densities
-        </ThemedText>
-        <Image
-          source={require('@/assets/images/react-logo.png')}
-          style={{ width: 100, height: 100, alignSelf: 'center' }}
-        />
-        <ExternalLink href="https://reactnative.dev/docs/images">
-          <ThemedText type="link">Learn more</ThemedText>
-        </ExternalLink>
-      </Collapsible>
-      <Collapsible title="Light and dark mode components">
-        <ThemedText>
-          This template has light and dark mode support. The{' '}
-          <ThemedText type="defaultSemiBold">useColorScheme()</ThemedText> hook lets you inspect
-          what the user&apos;s current color scheme is, and so you can adjust UI colors accordingly.
-        </ThemedText>
-        <ExternalLink href="https://docs.expo.dev/develop/user-interface/color-themes/">
-          <ThemedText type="link">Learn more</ThemedText>
-        </ExternalLink>
-      </Collapsible>
-      <Collapsible title="Animations">
-        <ThemedText>
-          This template includes an example of an animated component. The{' '}
-          <ThemedText type="defaultSemiBold">components/HelloWave.tsx</ThemedText> component uses
-          the powerful{' '}
-          <ThemedText type="defaultSemiBold" style={{ fontFamily: Fonts.mono }}>
-            react-native-reanimated
-          </ThemedText>{' '}
-          library to create a waving hand animation.
-        </ThemedText>
-        {Platform.select({
-          ios: (
-            <ThemedText>
-              The <ThemedText type="defaultSemiBold">components/ParallaxScrollView.tsx</ThemedText>{' '}
-              component provides a parallax effect for the header image.
-            </ThemedText>
-          ),
-        })}
-      </Collapsible>
-    </ParallaxScrollView>
+    <ScrollView style={styles.screen} contentContainerStyle={styles.container}>
+      <View style={styles.card}>
+        <Text style={styles.eyebrow}>Research basis</Text>
+        <Text style={styles.title}>Cross-Frequency De-Correlation</Text>
+        <Text style={styles.body}>
+          The therapy model is based on Yukhnovich et al. (2025), where dynamic spectral-ripple
+          modulation was used to reduce pathological synchrony near the tinnitus frequency.
+        </Text>
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>Core equations implemented</Text>
+        <Text style={styles.bullet}>• Amplitude modulation: A(t) = 1 + d sin(2pi[omega t + F S(t)] + q)</Text>
+        <Text style={styles.bullet}>• Phase modulation: psi(t) = pi(1 + d sin(2pi[omega t + F S(t)] + q))</Text>
+        <Text style={styles.bullet}>• Time-varying SMR: S(t) = mu + r sin(p + 2pi nu t)</Text>
+        <Text style={styles.bullet}>• Octave distance: F = log2(freq / tinnitusFreq)</Text>
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>Safety notes</Text>
+        <Text style={styles.bullet}>• This app is research-inspired and is not a medical device.</Text>
+        <Text style={styles.bullet}>• Keep playback volume low and stop if uncomfortable.</Text>
+        <Text style={styles.bullet}>• Headphones are recommended for side-specific playback.</Text>
+        <Text style={styles.bullet}>• Consult a clinician for personalized tinnitus care.</Text>
+      </View>
+    </ScrollView>
   );
 }
 
+const colors = {
+  bg: '#f6f2eb',
+  surface: 'rgba(255, 255, 255, 0.9)',
+  text: '#1b1a17',
+  muted: '#5f5a51',
+  primary: '#0b6f6a',
+  border: 'rgba(27, 26, 23, 0.08)',
+};
+
 const styles = StyleSheet.create({
-  headerImage: {
-    color: '#808080',
-    bottom: -90,
-    left: -35,
-    position: 'absolute',
+  screen: {
+    flex: 1,
+    backgroundColor: colors.bg,
   },
-  titleContainer: {
-    flexDirection: 'row',
-    gap: 8,
+  container: {
+    paddingHorizontal: 20,
+    paddingTop: 28,
+    paddingBottom: 80,
+    gap: 16,
+  },
+  card: {
+    backgroundColor: colors.surface,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: 20,
+    gap: 10,
+  },
+  eyebrow: {
+    color: colors.primary,
+    textTransform: 'uppercase',
+    letterSpacing: 2,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  title: {
+    fontSize: 32,
+    lineHeight: 36,
+    color: colors.text,
+    fontWeight: '700',
+  },
+  sectionTitle: {
+    fontSize: 22,
+    lineHeight: 28,
+    color: colors.text,
+    fontWeight: '700',
+  },
+  body: {
+    fontSize: 16,
+    lineHeight: 24,
+    color: colors.muted,
+  },
+  bullet: {
+    fontSize: 15,
+    lineHeight: 22,
+    color: colors.muted,
   },
 });
