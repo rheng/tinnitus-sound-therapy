@@ -13,9 +13,10 @@ import {
 import { nativeDecorrEngine } from '@/lib/audio/native-decorr-engine';
 import { TherapySettings, WebDecorrEngine } from '@/lib/audio/web-decorr-engine';
 
-const STORAGE_KEY = 'tinnitus-settings-v2';
+const STORAGE_KEY = 'tinnitus-settings-v3';
 
 const DEFAULT_SETTINGS: TherapySettings = {
+  therapyMethod: 'decorr',
   tinnitusFreq: 8000,
   modType: 'am',
   modDepth: 1,
@@ -28,7 +29,19 @@ const DEFAULT_SETTINGS: TherapySettings = {
   smrRateOfChange: 0.125,
   temporalModRate: 1,
   spectralProfile: 'flat',
+  lintsCenterOffsetOctaves: -0.5,
+  lintsBandwidthOctaves: 1,
+  lintsIntensityDbSl: 2,
+  lintsAmplitudeModRate: 40,
+  lintsAmplitudeModDepth: 0,
 };
+
+const LINTS_CENTER_SWEEP = [-1, -0.5, 0, 0.5, 1] as const;
+const LINTS_INTENSITY_SWEEP = [-4, -2, 0, 2, 4, 6] as const;
+const LINTS_TRIAL_SECONDS = 40;
+const LINTS_RATING_OPTIONS = [1, 2, 3, 4, 5] as const;
+
+type LintsGuideStage = 'center' | 'intensity' | 'done';
 
 function formatTime(ms: number) {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -41,6 +54,7 @@ function sanitizeSettings(value: unknown): TherapySettings {
   const raw = typeof value === 'object' && value ? (value as Partial<TherapySettings>) : {};
 
   return {
+    therapyMethod: raw.therapyMethod === 'lints' ? 'lints' : 'decorr',
     tinnitusFreq: clampNumber(raw.tinnitusFreq, 1000, 14000, 8000),
     modType: raw.modType === 'pm' ? 'pm' : 'am',
     modDepth: clampNumber(raw.modDepth, 0, 1, 1),
@@ -53,6 +67,11 @@ function sanitizeSettings(value: unknown): TherapySettings {
     smrRateOfChange: clampNumber(raw.smrRateOfChange, 0.05, 0.5, 0.125),
     temporalModRate: clampNumber(raw.temporalModRate, 0.5, 2, 1),
     spectralProfile: raw.spectralProfile === 'pink' ? 'pink' : 'flat',
+    lintsCenterOffsetOctaves: clampNumber(raw.lintsCenterOffsetOctaves, -1, 1, -0.5),
+    lintsBandwidthOctaves: clampNumber(raw.lintsBandwidthOctaves, 0.25, 2.5, 1),
+    lintsIntensityDbSl: clampNumber(raw.lintsIntensityDbSl, -4, 6, 2),
+    lintsAmplitudeModRate: clampNumber(raw.lintsAmplitudeModRate, 0.1, 100, 40),
+    lintsAmplitudeModDepth: clampNumber(raw.lintsAmplitudeModDepth, 0, 1, 0),
   };
 }
 
@@ -67,6 +86,41 @@ function clampNumber(value: number | undefined, min: number, max: number, fallba
 function quantize(value: number, min: number, max: number, step: number) {
   const next = min + Math.round((value - min) / step) * step;
   return Math.min(max, Math.max(min, Number(next.toFixed(6))));
+}
+
+function signed(value: number, decimals = 1) {
+  const abs = Math.abs(value).toFixed(decimals);
+  if (value > 0) {
+    return `+${abs}`;
+  }
+  if (value < 0) {
+    return `-${abs}`;
+  }
+  return Number(abs).toFixed(decimals);
+}
+
+function pickBestIndex(candidates: readonly number[], ratings: number[], fallbackIndex: number) {
+  let bestIndex = fallbackIndex;
+  let bestRating = -1;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const rating = ratings[i] ?? 0;
+    if (rating > bestRating) {
+      bestRating = rating;
+      bestIndex = i;
+      continue;
+    }
+
+    if (rating === bestRating && rating > 0) {
+      const currentAbs = Math.abs(candidates[i]);
+      const bestAbs = Math.abs(candidates[bestIndex]);
+      if (currentAbs < bestAbs) {
+        bestIndex = i;
+      }
+    }
+  }
+
+  return bestIndex;
 }
 
 type Option<T extends string> = {
@@ -177,6 +231,20 @@ export default function HomeScreen() {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [status, setStatus] = useState('Audio engine: not started');
   const [isLoaded, setIsLoaded] = useState(false);
+  const [showLintsGuide, setShowLintsGuide] = useState(false);
+  const [lintsGuideStage, setLintsGuideStage] = useState<LintsGuideStage>('center');
+  const [centerTrialIndex, setCenterTrialIndex] = useState(0);
+  const [intensityTrialIndex, setIntensityTrialIndex] = useState(0);
+  const [centerRatings, setCenterRatings] = useState<number[]>(
+    () => LINTS_CENTER_SWEEP.map(() => 0)
+  );
+  const [intensityRatings, setIntensityRatings] = useState<number[]>(
+    () => LINTS_INTENSITY_SWEEP.map(() => 0)
+  );
+  const [guideCenterOffset, setGuideCenterOffset] = useState(-0.5);
+  const [guideIntensityDbSl, setGuideIntensityDbSl] = useState(2);
+  const [guideTrialEndsAt, setGuideTrialEndsAt] = useState<number | null>(null);
+  const [guideClockMs, setGuideClockMs] = useState(() => Date.now());
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [accruedMs, setAccruedMs] = useState(0);
@@ -184,6 +252,7 @@ export default function HomeScreen() {
 
   const startMsRef = useRef<number | null>(null);
   const audioRef = useRef<WebDecorrEngine | null>(null);
+  const engineModeRef = useRef<'none' | 'session' | 'guide'>('none');
 
   useEffect(() => {
     if (Platform.OS !== 'web') {
@@ -238,6 +307,20 @@ export default function HomeScreen() {
   }, [isPlaying]);
 
   useEffect(() => {
+    if (!guideTrialEndsAt) {
+      return;
+    }
+
+    const interval = setInterval(() => {
+      setGuideClockMs(Date.now());
+    }, 200);
+
+    return () => {
+      clearInterval(interval);
+    };
+  }, [guideTrialEndsAt]);
+
+  useEffect(() => {
     return () => {
       if (audioRef.current) {
         void audioRef.current.dispose();
@@ -257,46 +340,265 @@ export default function HomeScreen() {
 
   const targetMs = settings.sessionMinutes * 60 * 1000;
   const progressPct = Math.min(100, (elapsedMs / Math.max(targetMs, 1)) * 100);
+  const guideSecondsLeft = guideTrialEndsAt ? Math.max(0, Math.ceil((guideTrialEndsAt - guideClockMs) / 1000)) : 0;
 
   const applySetting = <K extends keyof TherapySettings>(key: K, value: TherapySettings[K]) => {
     setSettings((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const stopAudioEngine = async () => {
+    if (Platform.OS === 'web') {
+      if (audioRef.current) {
+        await audioRef.current.stop();
+      }
+    } else if (nativeDecorrEngine.available) {
+      await nativeDecorrEngine.stop();
+    }
+    engineModeRef.current = 'none';
+  };
+
+  const startAudioEngine = async (
+    playSettings: TherapySettings,
+    mode: 'session' | 'guide',
+    label: string
+  ) => {
+    if (Platform.OS !== 'web') {
+      if (!nativeDecorrEngine.available) {
+        setStatus('Audio engine: native module unavailable (build a dev client, not Expo Go)');
+        return false;
+      }
+
+      try {
+        await nativeDecorrEngine.start(playSettings);
+      } catch {
+        setStatus('Audio engine: native start failed');
+        return false;
+      }
+
+      setStatus(`${label} (native)`);
+      engineModeRef.current = mode;
+      return true;
+    }
+
+    if (!audioRef.current) {
+      audioRef.current = new WebDecorrEngine();
+    }
+
+    if (!audioRef.current.supported) {
+      setStatus('Audio engine: Web Audio API not supported in this browser');
+      return false;
+    }
+
+    try {
+      await audioRef.current.start(playSettings);
+    } catch {
+      setStatus('Audio engine: error starting');
+      return false;
+    }
+
+    setStatus(label);
+    engineModeRef.current = mode;
+    return true;
+  };
+
+  const stopGuideTrial = async (message?: string) => {
+    setGuideTrialEndsAt(null);
+    if (engineModeRef.current === 'guide') {
+      await stopAudioEngine();
+    }
+    if (message) {
+      setStatus(message);
+    }
+  };
+
+  useEffect(() => {
+    if (!guideTrialEndsAt) {
+      return;
+    }
+    if (guideClockMs < guideTrialEndsAt) {
+      return;
+    }
+    setGuideTrialEndsAt(null);
+
+    if (engineModeRef.current !== 'guide') {
+      setStatus('LINTS guide: trial ended. Rate soothing effect, then continue.');
+      return;
+    }
+
+    const stopGuideAudio = async () => {
+      if (Platform.OS === 'web') {
+        if (audioRef.current) {
+          await audioRef.current.stop();
+        }
+      } else if (nativeDecorrEngine.available) {
+        await nativeDecorrEngine.stop();
+      }
+      engineModeRef.current = 'none';
+      setStatus('LINTS guide: trial ended. Rate soothing effect, then continue.');
+    };
+
+    void stopGuideAudio();
+  }, [guideClockMs, guideTrialEndsAt]);
+
+  const openLintsGuide = () => {
+    if (isPlaying) {
+      setStatus('Stop your current session before starting the LINTS fitting guide.');
+      return;
+    }
+    if (engineModeRef.current === 'guide') {
+      void stopGuideTrial();
+    }
+
+    setSettings((prev) => ({ ...prev, therapyMethod: 'lints', diagnosticTone: false }));
+    setShowLintsGuide(true);
+    setLintsGuideStage('center');
+    setCenterTrialIndex(0);
+    setIntensityTrialIndex(0);
+    setCenterRatings(LINTS_CENTER_SWEEP.map(() => 0));
+    setIntensityRatings(LINTS_INTENSITY_SWEEP.map(() => 0));
+    setGuideCenterOffset(-0.5);
+    setGuideIntensityDbSl(2);
+    setGuideTrialEndsAt(null);
+    setGuideClockMs(Date.now());
+    setStatus('LINTS guide: ready. Start the first 40-second center trial.');
+  };
+
+  const closeLintsGuide = async (message?: string) => {
+    await stopGuideTrial();
+    setShowLintsGuide(false);
+    if (message) {
+      setStatus(message);
+    }
+  };
+
+  const setCurrentGuideRating = (rating: number) => {
+    if (lintsGuideStage === 'center') {
+      setCenterRatings((prev) => {
+        const next = [...prev];
+        next[centerTrialIndex] = rating;
+        return next;
+      });
+      return;
+    }
+
+    if (lintsGuideStage === 'intensity') {
+      setIntensityRatings((prev) => {
+        const next = [...prev];
+        next[intensityTrialIndex] = rating;
+        return next;
+      });
+    }
+  };
+
+  const startGuideTrial = async () => {
+    if (!showLintsGuide || lintsGuideStage === 'done') {
+      return;
+    }
+
+    const center = lintsGuideStage === 'center' ? LINTS_CENTER_SWEEP[centerTrialIndex] : guideCenterOffset;
+    const intensity = lintsGuideStage === 'center' ? 2 : LINTS_INTENSITY_SWEEP[intensityTrialIndex];
+
+    if (guideTrialEndsAt) {
+      await stopGuideTrial();
+    }
+
+    const trialSettings: TherapySettings = {
+      ...settings,
+      therapyMethod: 'lints',
+      diagnosticTone: false,
+      lintsCenterOffsetOctaves: center,
+      lintsIntensityDbSl: intensity,
+    };
+
+    const label =
+      lintsGuideStage === 'center'
+        ? `LINTS guide: center ${signed(center, 1)} oct, intensity +2 dB SL`
+        : `LINTS guide: center ${signed(guideCenterOffset, 1)} oct, intensity ${signed(intensity, 0)} dB SL`;
+
+    const started = await startAudioEngine(trialSettings, 'guide', label);
+    if (!started) {
+      return;
+    }
+
+    const now = Date.now();
+    setGuideClockMs(now);
+    setGuideTrialEndsAt(now + LINTS_TRIAL_SECONDS * 1000);
+  };
+
+  const continueGuide = async () => {
+    if (lintsGuideStage === 'done') {
+      return;
+    }
+
+    if (guideTrialEndsAt) {
+      await stopGuideTrial();
+    }
+
+    if (lintsGuideStage === 'center') {
+      if ((centerRatings[centerTrialIndex] ?? 0) <= 0) {
+        setStatus('LINTS guide: select a soothing score before continuing.');
+        return;
+      }
+
+      if (centerTrialIndex < LINTS_CENTER_SWEEP.length - 1) {
+        setCenterTrialIndex((prev) => prev + 1);
+        setStatus('LINTS guide: move to the next center-frequency trial.');
+        return;
+      }
+
+      const bestCenterIndex = pickBestIndex(LINTS_CENTER_SWEEP, centerRatings, 1);
+      const bestCenter = LINTS_CENTER_SWEEP[bestCenterIndex];
+      setGuideCenterOffset(bestCenter);
+      setIntensityTrialIndex(0);
+      setIntensityRatings(LINTS_INTENSITY_SWEEP.map(() => 0));
+      setLintsGuideStage('intensity');
+      setStatus(
+        `LINTS guide: best center is ${signed(bestCenter, 1)} oct. Now test loudness levels.`
+      );
+      return;
+    }
+
+    if ((intensityRatings[intensityTrialIndex] ?? 0) <= 0) {
+      setStatus('LINTS guide: select a soothing score before continuing.');
+      return;
+    }
+
+    if (intensityTrialIndex < LINTS_INTENSITY_SWEEP.length - 1) {
+      setIntensityTrialIndex((prev) => prev + 1);
+      setStatus('LINTS guide: move to the next intensity trial.');
+      return;
+    }
+
+    const bestIntensityIndex = pickBestIndex(LINTS_INTENSITY_SWEEP, intensityRatings, 3);
+    const bestIntensity = LINTS_INTENSITY_SWEEP[bestIntensityIndex];
+    setGuideIntensityDbSl(bestIntensity);
+    setLintsGuideStage('done');
+    setSettings((prev) => ({
+      ...prev,
+      therapyMethod: 'lints',
+      lintsCenterOffsetOctaves: guideCenterOffset,
+      lintsIntensityDbSl: bestIntensity,
+      diagnosticTone: false,
+    }));
+    setStatus(
+      `LINTS guide complete: center ${signed(guideCenterOffset, 1)} oct, intensity ${signed(bestIntensity, 0)} dB SL applied.`
+    );
   };
 
   const startSession = async () => {
     if (isPlaying) {
       return;
     }
-
-    if (Platform.OS !== 'web') {
-      if (!nativeDecorrEngine.available) {
-        setStatus('Audio engine: native module unavailable (build a dev client, not Expo Go)');
-        return;
-      }
-      try {
-        await nativeDecorrEngine.start(settings);
-      } catch {
-        setStatus('Audio engine: native start failed');
-        return;
-      }
-      setStatus('Audio engine: playing (native)');
-    } else {
-      if (!audioRef.current) {
-        audioRef.current = new WebDecorrEngine();
-      }
-
-      if (!audioRef.current.supported) {
-        setStatus('Audio engine: Web Audio API not supported in this browser');
-        return;
-      }
-
-      try {
-        await audioRef.current.start(settings);
-      } catch {
-        setStatus('Audio engine: error starting');
-        return;
-      }
-      setStatus('Audio engine: playing');
+    if (showLintsGuide) {
+      setStatus('Close the LINTS guide before starting a full session.');
+      return;
     }
+    const methodLabel = settings.therapyMethod === 'lints' ? 'LINTS' : 'de-correlation';
+    const started = await startAudioEngine(settings, 'session', `Audio engine: ${methodLabel}`);
+    if (!started) {
+      return;
+    }
+
     if (settings.diagnosticTone) {
       setStatus(Platform.OS === 'web' ? 'Audio engine: 440 Hz test tone' : 'Audio engine: 440 Hz test tone (native)');
     }
@@ -319,13 +621,10 @@ export default function HomeScreen() {
   };
 
   const stopSession = async () => {
-    if (Platform.OS === 'web') {
-      if (audioRef.current) {
-        await audioRef.current.stop();
-      }
-    } else if (nativeDecorrEngine.available) {
-      await nativeDecorrEngine.stop();
+    if (engineModeRef.current !== 'none') {
+      await stopAudioEngine();
     }
+    setGuideTrialEndsAt(null);
 
     startMsRef.current = null;
     setIsPlaying(false);
@@ -333,6 +632,17 @@ export default function HomeScreen() {
     setClockMs(Date.now());
     setStatus('Audio engine: stopped');
   };
+
+  const guideCenterCandidate =
+    lintsGuideStage === 'center' ? LINTS_CENTER_SWEEP[centerTrialIndex] : guideCenterOffset;
+  const guideIntensityCandidate =
+    lintsGuideStage === 'center' ? 2 : LINTS_INTENSITY_SWEEP[intensityTrialIndex];
+  const guideCurrentRating =
+    lintsGuideStage === 'center'
+      ? centerRatings[centerTrialIndex] ?? 0
+      : lintsGuideStage === 'intensity'
+        ? intensityRatings[intensityTrialIndex] ?? 0
+        : 0;
 
   return (
     <View style={styles.screen}>
@@ -345,10 +655,10 @@ export default function HomeScreen() {
       <ScrollView contentContainerStyle={styles.container}>
         <View style={styles.heroCard}>
           <Text style={styles.eyebrow}>Daily sound therapy</Text>
-          <Text style={styles.heroTitle}>Cross-Frequency De-Correlation</Text>
+          <Text style={styles.heroTitle}>Tinnitus Sound Therapy</Text>
           <Text style={styles.heroSub}>
-            A research-inspired listening tool that applies dynamic spectral-ripple modulation around
-            your tinnitus frequency. Use headphones and keep volume comfortable.
+            A research-inspired listening tool with two protocols: cross-frequency de-correlation and
+            LINTS (low-intensity narrowband noise). Use headphones and keep volume comfortable.
           </Text>
         </View>
 
@@ -410,10 +720,22 @@ export default function HomeScreen() {
         <View style={styles.card}>
           <View style={styles.cardHeaderText}>
             <Text style={styles.cardTitle}>Sound settings</Text>
-            <Text style={styles.muted}>Based on Yukhnovich et al. (2025) methodology.</Text>
+            <Text style={styles.muted}>Choose either de-correlation or LINTS narrowband-noise therapy.</Text>
           </View>
 
           <View style={[styles.fieldsGrid, isWide && styles.fieldsGridWide]}>
+            <View style={styles.fieldCell}>
+              <Text style={styles.fieldLabel}>Therapy method</Text>
+              <SegmentedControl
+                value={settings.therapyMethod}
+                onChange={(value) => applySetting('therapyMethod', value)}
+                options={[
+                  { value: 'decorr', label: 'De-correlation' },
+                  { value: 'lints', label: 'LINTS noise' },
+                ]}
+              />
+            </View>
+
             <View style={styles.fieldCell}>
               <NumberField
                 label="Tinnitus frequency (Hz)"
@@ -423,30 +745,6 @@ export default function HomeScreen() {
                 value={settings.tinnitusFreq}
                 onChange={(value) => applySetting('tinnitusFreq', value)}
                 formatValue={(value) => `${Math.round(value)} Hz`}
-              />
-            </View>
-
-            <View style={styles.fieldCell}>
-              <Text style={styles.fieldLabel}>Modulation type</Text>
-              <SegmentedControl
-                value={settings.modType}
-                onChange={(value) => applySetting('modType', value)}
-                options={[
-                  { value: 'am', label: 'Amplitude (Eq. 2)' },
-                  { value: 'pm', label: 'Phase (Eq. 3)' },
-                ]}
-              />
-            </View>
-
-            <View style={styles.fieldCell}>
-              <NumberField
-                label="Modulation depth (d)"
-                min={0}
-                max={1}
-                step={0.05}
-                value={settings.modDepth}
-                onChange={(value) => applySetting('modDepth', value)}
-                formatValue={(value) => value.toFixed(2)}
               />
             </View>
 
@@ -474,78 +772,277 @@ export default function HomeScreen() {
                 formatValue={(value) => `${Math.round(value)}%`}
               />
             </View>
-
-            <View style={styles.fieldCell}>
-              <Text style={styles.fieldLabel}>Spectral profile</Text>
-              <SegmentedControl
-                value={settings.spectralProfile}
-                onChange={(value) => applySetting('spectralProfile', value)}
-                options={[
-                  { value: 'flat', label: 'Standard (Flat)' },
-                  { value: 'pink', label: 'Natural (1/f Pink)' },
-                ]}
-              />
-            </View>
           </View>
+
+          {settings.therapyMethod === 'decorr' ? (
+            <View style={[styles.fieldsGrid, isWide && styles.fieldsGridWide]}>
+              <View style={styles.fieldCell}>
+                <Text style={styles.fieldLabel}>Modulation type</Text>
+                <SegmentedControl
+                  value={settings.modType}
+                  onChange={(value) => applySetting('modType', value)}
+                  options={[
+                    { value: 'am', label: 'Amplitude (Eq. 2)' },
+                    { value: 'pm', label: 'Phase (Eq. 3)' },
+                  ]}
+                />
+              </View>
+
+              <View style={styles.fieldCell}>
+                <NumberField
+                  label="Modulation depth (d)"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={settings.modDepth}
+                  onChange={(value) => applySetting('modDepth', value)}
+                  formatValue={(value) => value.toFixed(2)}
+                />
+              </View>
+
+              <View style={styles.fieldCell}>
+                <Text style={styles.fieldLabel}>Spectral profile</Text>
+                <SegmentedControl
+                  value={settings.spectralProfile}
+                  onChange={(value) => applySetting('spectralProfile', value)}
+                  options={[
+                    { value: 'flat', label: 'Standard (Flat)' },
+                    { value: 'pink', label: 'Natural (1/f Pink)' },
+                  ]}
+                />
+              </View>
+            </View>
+          ) : (
+            <View style={[styles.fieldsGrid, isWide && styles.fieldsGridWide]}>
+              <View style={styles.fieldCell}>
+                <NumberField
+                  label="Center offset from tinnitus (octaves)"
+                  min={-1}
+                  max={1}
+                  step={0.25}
+                  value={settings.lintsCenterOffsetOctaves}
+                  onChange={(value) => applySetting('lintsCenterOffsetOctaves', value)}
+                  formatValue={(value) => value.toFixed(2)}
+                />
+              </View>
+
+              <View style={styles.fieldCell}>
+                <NumberField
+                  label="Noise bandwidth (octaves)"
+                  min={0.25}
+                  max={2.5}
+                  step={0.25}
+                  value={settings.lintsBandwidthOctaves}
+                  onChange={(value) => applySetting('lintsBandwidthOctaves', value)}
+                  formatValue={(value) => value.toFixed(2)}
+                />
+              </View>
+
+              <View style={styles.fieldCell}>
+                <NumberField
+                  label="Intensity (dB SL)"
+                  min={-4}
+                  max={6}
+                  step={1}
+                  value={settings.lintsIntensityDbSl}
+                  onChange={(value) => applySetting('lintsIntensityDbSl', value)}
+                  formatValue={(value) => `${value.toFixed(0)} dB`}
+                />
+              </View>
+            </View>
+          )}
+
+          {settings.therapyMethod === 'lints' ? (
+            <View style={styles.guideWrap}>
+              <View style={styles.guideHeaderRow}>
+                <View style={styles.cardHeaderText}>
+                  <Text style={styles.guideTitle}>LINTS fitting guide</Text>
+                  <Text style={styles.muted}>
+                    Guided fitting: 40-second trials, then rate soothing effect (1-5).
+                  </Text>
+                </View>
+                {showLintsGuide ? (
+                  <Pressable onPress={() => void closeLintsGuide('LINTS guide closed.')} style={styles.guideGhostButton}>
+                    <Text style={styles.guideGhostButtonText}>Close</Text>
+                  </Pressable>
+                ) : (
+                  <Pressable onPress={openLintsGuide} style={styles.guidePrimaryButton}>
+                    <Text style={styles.guidePrimaryButtonText}>Start guide</Text>
+                  </Pressable>
+                )}
+              </View>
+
+              {showLintsGuide ? (
+                <View style={styles.guideBody}>
+                  {lintsGuideStage === 'done' ? (
+                    <View style={styles.guideResult}>
+                      <Text style={styles.guideStage}>Guide complete</Text>
+                      <Text style={styles.muted}>
+                        Recommended center: {signed(guideCenterOffset, 1)} oct, intensity:{' '}
+                        {signed(guideIntensityDbSl, 0)} dB SL.
+                      </Text>
+                      <View style={styles.buttonRow}>
+                        <Pressable
+                          onPress={() =>
+                            void closeLintsGuide(
+                              `LINTS guide applied: center ${signed(guideCenterOffset, 1)} oct, intensity ${signed(guideIntensityDbSl, 0)} dB SL.`
+                            )
+                          }
+                          style={[styles.actionButton, styles.primaryButton]}>
+                          <Text style={styles.primaryButtonText}>Use and close</Text>
+                        </Pressable>
+                        <Pressable onPress={openLintsGuide} style={[styles.actionButton, styles.ghostButton]}>
+                          <Text style={styles.ghostButtonText}>Run again</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : (
+                    <>
+                      <Text style={styles.guideStage}>
+                        Step {lintsGuideStage === 'center' ? '1/2 (Center)' : '2/2 (Intensity)'}
+                      </Text>
+                      <Text style={styles.muted}>
+                        Trial {lintsGuideStage === 'center' ? centerTrialIndex + 1 : intensityTrialIndex + 1} of{' '}
+                        {lintsGuideStage === 'center' ? LINTS_CENTER_SWEEP.length : LINTS_INTENSITY_SWEEP.length}
+                      </Text>
+                      <Text style={styles.noteItem}>
+                        Center {signed(guideCenterCandidate, 1)} oct, intensity {signed(guideIntensityCandidate, 0)} dB
+                        SL.
+                      </Text>
+                      <Text style={styles.muted}>
+                        {guideTrialEndsAt ? `Trial running: ${guideSecondsLeft}s remaining` : 'Play trial, then score soothing effect.'}
+                      </Text>
+
+                      <View style={styles.ratingRow}>
+                        {LINTS_RATING_OPTIONS.map((option) => (
+                          <Pressable
+                            key={option}
+                            onPress={() => setCurrentGuideRating(option)}
+                            style={[
+                              styles.ratingButton,
+                              guideCurrentRating === option && styles.ratingButtonActive,
+                            ]}>
+                            <Text
+                              style={[
+                                styles.ratingLabel,
+                                guideCurrentRating === option && styles.ratingLabelActive,
+                              ]}>
+                              {option}
+                            </Text>
+                          </Pressable>
+                        ))}
+                      </View>
+
+                      <View style={styles.buttonRow}>
+                        <Pressable onPress={() => void startGuideTrial()} style={[styles.actionButton, styles.primaryButton]}>
+                          <Text style={styles.primaryButtonText}>Play 40s trial</Text>
+                        </Pressable>
+                        <Pressable onPress={() => void stopGuideTrial('LINTS guide: trial stopped.')} style={[styles.actionButton, styles.ghostButton]}>
+                          <Text style={styles.ghostButtonText}>Stop trial</Text>
+                        </Pressable>
+                        <Pressable onPress={() => void continueGuide()} style={[styles.actionButton, styles.guideGhostButton]}>
+                          <Text style={styles.guideGhostButtonText}>Save rating and continue</Text>
+                        </Pressable>
+                      </View>
+                    </>
+                  )}
+                </View>
+              ) : (
+                <Text style={styles.muted}>
+                  This walkthrough helps pick center offset and intensity using the trial method from LINTS studies.
+                </Text>
+              )}
+            </View>
+          ) : null}
 
           <View style={styles.advancedWrap}>
             <Pressable style={styles.advancedHeader} onPress={() => setShowAdvanced((prev) => !prev)}>
               <Text style={styles.advancedTitle}>
-                Advanced modulation controls (Eq. 5: S(t) = mu + r sin(p + 2pi nu t))
+                {settings.therapyMethod === 'decorr'
+                  ? 'Advanced de-correlation controls (Eq. 5: S(t) = mu + r sin(p + 2pi nu t))'
+                  : 'LINTS advanced controls (optional amplitude modulation)'}
               </Text>
               <Text style={styles.advancedToggle}>{showAdvanced ? 'Hide' : 'Show'}</Text>
             </Pressable>
 
             {showAdvanced ? (
-              <View style={[styles.fieldsGrid, isWide && styles.fieldsGridWide]}>
-                <View style={styles.fieldCell}>
-                  <NumberField
-                    label="SMR mean mu (cycles/octave)"
-                    min={1}
-                    max={8}
-                    step={0.5}
-                    value={settings.smrMean}
-                    onChange={(value) => applySetting('smrMean', value)}
-                    formatValue={(value) => value.toFixed(1)}
-                  />
-                </View>
+              settings.therapyMethod === 'decorr' ? (
+                <View style={[styles.fieldsGrid, isWide && styles.fieldsGridWide]}>
+                  <View style={styles.fieldCell}>
+                    <NumberField
+                      label="SMR mean mu (cycles/octave)"
+                      min={1}
+                      max={8}
+                      step={0.5}
+                      value={settings.smrMean}
+                      onChange={(value) => applySetting('smrMean', value)}
+                      formatValue={(value) => value.toFixed(1)}
+                    />
+                  </View>
 
-                <View style={styles.fieldCell}>
-                  <NumberField
-                    label="SMR variability r"
-                    min={0}
-                    max={5}
-                    step={0.5}
-                    value={settings.smrVariability}
-                    onChange={(value) => applySetting('smrVariability', value)}
-                    formatValue={(value) => value.toFixed(1)}
-                  />
-                </View>
+                  <View style={styles.fieldCell}>
+                    <NumberField
+                      label="SMR variability r"
+                      min={0}
+                      max={5}
+                      step={0.5}
+                      value={settings.smrVariability}
+                      onChange={(value) => applySetting('smrVariability', value)}
+                      formatValue={(value) => value.toFixed(1)}
+                    />
+                  </View>
 
-                <View style={styles.fieldCell}>
-                  <NumberField
-                    label="SMR rate of change nu (Hz)"
-                    min={0.05}
-                    max={0.5}
-                    step={0.025}
-                    value={settings.smrRateOfChange}
-                    onChange={(value) => applySetting('smrRateOfChange', value)}
-                    formatValue={(value) => value.toFixed(3)}
-                  />
-                </View>
+                  <View style={styles.fieldCell}>
+                    <NumberField
+                      label="SMR rate of change nu (Hz)"
+                      min={0.05}
+                      max={0.5}
+                      step={0.025}
+                      value={settings.smrRateOfChange}
+                      onChange={(value) => applySetting('smrRateOfChange', value)}
+                      formatValue={(value) => value.toFixed(3)}
+                    />
+                  </View>
 
-                <View style={styles.fieldCell}>
-                  <NumberField
-                    label="Temporal mod rate omega (Hz)"
-                    min={0.5}
-                    max={2}
-                    step={0.1}
-                    value={settings.temporalModRate}
-                    onChange={(value) => applySetting('temporalModRate', value)}
-                    formatValue={(value) => value.toFixed(1)}
-                  />
+                  <View style={styles.fieldCell}>
+                    <NumberField
+                      label="Temporal mod rate omega (Hz)"
+                      min={0.5}
+                      max={2}
+                      step={0.1}
+                      value={settings.temporalModRate}
+                      onChange={(value) => applySetting('temporalModRate', value)}
+                      formatValue={(value) => value.toFixed(1)}
+                    />
+                  </View>
                 </View>
-              </View>
+              ) : (
+                <View style={[styles.fieldsGrid, isWide && styles.fieldsGridWide]}>
+                  <View style={styles.fieldCell}>
+                    <NumberField
+                      label="LINTS AM depth (0-1)"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={settings.lintsAmplitudeModDepth}
+                      onChange={(value) => applySetting('lintsAmplitudeModDepth', value)}
+                      formatValue={(value) => value.toFixed(2)}
+                    />
+                  </View>
+
+                  <View style={styles.fieldCell}>
+                    <NumberField
+                      label="LINTS AM rate (Hz)"
+                      min={0.1}
+                      max={100}
+                      step={1}
+                      value={settings.lintsAmplitudeModRate}
+                      onChange={(value) => applySetting('lintsAmplitudeModRate', value)}
+                      formatValue={(value) => value.toFixed(1)}
+                    />
+                  </View>
+                </View>
+              )
             ) : null}
           </View>
         </View>
@@ -558,9 +1055,11 @@ export default function HomeScreen() {
             • Keep volume low and comfortable. Headphones are recommended for side-specific playback.
           </Text>
           <Text style={styles.noteItem}>
-            • Daily use in the referenced study was around 60 minutes, with individual adjustment.
+            • Daily use in studies was around 60 minutes, with individual adjustment.
           </Text>
-          <Text style={styles.noteItem}>• Parameters are based on Yukhnovich et al. (2025).</Text>
+          <Text style={styles.noteItem}>
+            • LINTS studies used narrowband noise near hearing threshold with personalized fitting.
+          </Text>
         </View>
       </ScrollView>
     </View>
@@ -730,6 +1229,7 @@ const styles = StyleSheet.create({
   buttonRow: {
     flexDirection: 'row',
     gap: 10,
+    flexWrap: 'wrap',
   },
   actionButton: {
     borderRadius: 999,
@@ -871,6 +1371,85 @@ const styles = StyleSheet.create({
     color: colors.primary,
     fontWeight: '700',
     fontSize: 13,
+  },
+  guideWrap: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    paddingTop: 14,
+    gap: 10,
+  },
+  guideHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 10,
+    alignItems: 'flex-start',
+  },
+  guideTitle: {
+    color: colors.text,
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  guideBody: {
+    gap: 10,
+  },
+  guideStage: {
+    color: colors.primaryDark,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  guideResult: {
+    gap: 10,
+  },
+  guidePrimaryButton: {
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    backgroundColor: colors.primary,
+  },
+  guidePrimaryButtonText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  guideGhostButton: {
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(11, 111, 106, 0.3)',
+    backgroundColor: 'transparent',
+  },
+  guideGhostButtonText: {
+    color: colors.primaryDark,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  ratingRow: {
+    flexDirection: 'row',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  ratingButton: {
+    width: 40,
+    height: 40,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: 'rgba(27, 26, 23, 0.15)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#fff',
+  },
+  ratingButtonActive: {
+    backgroundColor: 'rgba(11, 111, 106, 0.12)',
+    borderColor: 'rgba(11, 111, 106, 0.5)',
+  },
+  ratingLabel: {
+    color: colors.primaryDark,
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  ratingLabelActive: {
+    fontWeight: '800',
   },
   noteItem: {
     color: colors.muted,

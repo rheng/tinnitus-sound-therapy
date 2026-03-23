@@ -1,8 +1,10 @@
 export type ModType = 'am' | 'pm';
 export type Side = 'both' | 'left' | 'right';
 export type SpectralProfile = 'flat' | 'pink';
+export type TherapyMethod = 'decorr' | 'lints';
 
 export type TherapySettings = {
+  therapyMethod: TherapyMethod;
   tinnitusFreq: number;
   modType: ModType;
   modDepth: number;
@@ -15,6 +17,11 @@ export type TherapySettings = {
   smrRateOfChange: number;
   temporalModRate: number;
   spectralProfile: SpectralProfile;
+  lintsCenterOffsetOctaves: number;
+  lintsBandwidthOctaves: number;
+  lintsIntensityDbSl: number;
+  lintsAmplitudeModRate: number;
+  lintsAmplitudeModDepth: number;
 };
 
 type GeneratorSettings = Pick<
@@ -30,6 +37,45 @@ type GeneratorSettings = Pick<
 >;
 
 const TWO_PI = Math.PI * 2;
+
+class BiquadBandPass {
+  private b0 = 1;
+  private b1 = 0;
+  private b2 = 0;
+  private a1 = 0;
+  private a2 = 0;
+  private z1 = 0;
+  private z2 = 0;
+
+  configure(sampleRate: number, centerHz: number, q: number) {
+    const omega = (TWO_PI * centerHz) / sampleRate;
+    const cos = Math.cos(omega);
+    const sin = Math.sin(omega);
+    const alpha = sin / (2 * q);
+
+    const b0 = alpha;
+    const b1 = 0;
+    const b2 = -alpha;
+    const a0 = 1 + alpha;
+    const a1 = -2 * cos;
+    const a2 = 1 - alpha;
+
+    this.b0 = b0 / a0;
+    this.b1 = b1 / a0;
+    this.b2 = b2 / a0;
+    this.a1 = a1 / a0;
+    this.a2 = a2 / a0;
+    this.z1 = 0;
+    this.z2 = 0;
+  }
+
+  process(input: number) {
+    const out = this.b0 * input + this.z1;
+    this.z1 = this.b1 * input - this.a1 * out + this.z2;
+    this.z2 = this.b2 * input - this.a2 * out;
+    return out;
+  }
+}
 
 class DecorrelateGenerator {
   private settings: GeneratorSettings = {
@@ -190,13 +236,111 @@ class DecorrelateGenerator {
   }
 }
 
+type LintsSettings = Pick<
+  TherapySettings,
+  | 'tinnitusFreq'
+  | 'lintsCenterOffsetOctaves'
+  | 'lintsBandwidthOctaves'
+  | 'lintsIntensityDbSl'
+  | 'lintsAmplitudeModRate'
+  | 'lintsAmplitudeModDepth'
+>;
+
+class LintsGenerator {
+  private settings: LintsSettings = {
+    tinnitusFreq: 8000,
+    lintsCenterOffsetOctaves: -0.5,
+    lintsBandwidthOctaves: 1,
+    lintsIntensityDbSl: 2,
+    lintsAmplitudeModRate: 40,
+    lintsAmplitudeModDepth: 0,
+  };
+
+  private sampleRate = 48000;
+  private amPhase = 0;
+  private filterA = new BiquadBandPass();
+  private filterB = new BiquadBandPass();
+
+  initialize(sampleRate: number) {
+    this.sampleRate = sampleRate;
+    this.configureFilters();
+  }
+
+  updateSettings(next: Partial<LintsSettings>) {
+    this.settings = {
+      ...this.settings,
+      ...next,
+      tinnitusFreq: clamp(next.tinnitusFreq ?? this.settings.tinnitusFreq, 500, 16000),
+      lintsCenterOffsetOctaves: clamp(
+        next.lintsCenterOffsetOctaves ?? this.settings.lintsCenterOffsetOctaves,
+        -1,
+        1
+      ),
+      lintsBandwidthOctaves: clamp(
+        next.lintsBandwidthOctaves ?? this.settings.lintsBandwidthOctaves,
+        0.25,
+        2.5
+      ),
+      lintsIntensityDbSl: clamp(next.lintsIntensityDbSl ?? this.settings.lintsIntensityDbSl, -4, 6),
+      lintsAmplitudeModRate: clamp(
+        next.lintsAmplitudeModRate ?? this.settings.lintsAmplitudeModRate,
+        0.1,
+        100
+      ),
+      lintsAmplitudeModDepth: clamp(
+        next.lintsAmplitudeModDepth ?? this.settings.lintsAmplitudeModDepth,
+        0,
+        1
+      ),
+    };
+    this.configureFilters();
+  }
+
+  fill(channel: Float32Array) {
+    const { lintsAmplitudeModDepth, lintsAmplitudeModRate } = this.settings;
+    const phaseInc = (TWO_PI * lintsAmplitudeModRate) / this.sampleRate;
+    const level = 0.03 * Math.pow(10, this.settings.lintsIntensityDbSl / 20);
+
+    for (let i = 0; i < channel.length; i++) {
+      const white = Math.random() * 2 - 1;
+      const filtered = this.filterB.process(this.filterA.process(white));
+      const am = 1 + lintsAmplitudeModDepth * Math.sin(this.amPhase);
+      this.amPhase += phaseInc;
+      if (this.amPhase > TWO_PI) {
+        this.amPhase -= TWO_PI;
+      }
+      channel[i] = clamp(filtered * level * am, -0.95, 0.95);
+    }
+  }
+
+  private configureFilters() {
+    const nyquist = this.sampleRate * 0.5;
+    const centerTarget = this.settings.tinnitusFreq * Math.pow(2, this.settings.lintsCenterOffsetOctaves);
+    const center = clamp(centerTarget, 250, Math.min(10_000, nyquist * 0.85));
+
+    const halfBandwidth = this.settings.lintsBandwidthOctaves / 2;
+    let low = center / Math.pow(2, halfBandwidth);
+    let high = center * Math.pow(2, halfBandwidth);
+
+    low = clamp(low, 80, nyquist * 0.8);
+    high = clamp(high, low + 50, nyquist * 0.95);
+
+    const bandwidthHz = Math.max(50, high - low);
+    const q = clamp(center / bandwidthHz, 0.2, 20);
+    this.filterA.configure(this.sampleRate, center, q);
+    this.filterB.configure(this.sampleRate, center, q);
+  }
+}
+
 export class WebDecorrEngine {
   private context: AudioContext | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
   private gainNode: GainNode | null = null;
   private generator = new DecorrelateGenerator();
+  private lintsGenerator = new LintsGenerator();
   private playing = false;
   private side: Side = 'both';
+  private method: TherapyMethod = 'decorr';
   private diagnosticTone = false;
   private tonePhase = 0;
 
@@ -227,6 +371,7 @@ export class WebDecorrEngine {
     if (needsInit) {
       this.context = new AudioContextCtor();
       this.generator.initialize(this.context.sampleRate);
+      this.lintsGenerator.initialize(this.context.sampleRate);
       this.scriptNode = this.context.createScriptProcessor(1024, 0, 2);
       this.gainNode = this.context.createGain();
     }
@@ -261,7 +406,11 @@ export class WebDecorrEngine {
           }
         }
       } else {
-        this.generator.fill(left);
+        if (this.method === 'lints') {
+          this.lintsGenerator.fill(left);
+        } else {
+          this.generator.fill(left);
+        }
       }
 
       if (this.side === 'left') {
@@ -292,6 +441,7 @@ export class WebDecorrEngine {
   }
 
   updateSettings(settings: TherapySettings) {
+    this.method = settings.therapyMethod;
     this.side = settings.side;
     this.diagnosticTone = !!settings.diagnosticTone;
 
@@ -304,6 +454,14 @@ export class WebDecorrEngine {
       smrRateOfChange: settings.smrRateOfChange,
       temporalModRate: settings.temporalModRate,
       spectralProfile: settings.spectralProfile,
+    });
+    this.lintsGenerator.updateSettings({
+      tinnitusFreq: settings.tinnitusFreq,
+      lintsCenterOffsetOctaves: settings.lintsCenterOffsetOctaves,
+      lintsBandwidthOctaves: settings.lintsBandwidthOctaves,
+      lintsIntensityDbSl: settings.lintsIntensityDbSl,
+      lintsAmplitudeModRate: settings.lintsAmplitudeModRate,
+      lintsAmplitudeModDepth: settings.lintsAmplitudeModDepth,
     });
 
     if (this.gainNode) {

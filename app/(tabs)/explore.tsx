@@ -5,10 +5,11 @@ export default function ResearchScreen() {
     <ScrollView style={styles.screen} contentContainerStyle={styles.container}>
       <View style={styles.card}>
         <Text style={styles.eyebrow}>Research basis</Text>
-        <Text style={styles.title}>Cross-Frequency De-Correlation</Text>
+        <Text style={styles.title}>Therapy Protocols</Text>
         <Text style={styles.body}>
-          The therapy model is based on Yukhnovich et al. (2025), where dynamic spectral-ripple
-          modulation was used to reduce pathological synchrony near the tinnitus frequency.
+          This app now includes two research-inspired methods: cross-frequency de-correlation
+          (Yukhnovich et al., 2025) and LINTS low-intensity narrowband-noise therapy (Nobes et al.,
+          2025).
         </Text>
       </View>
 
@@ -18,6 +19,14 @@ export default function ResearchScreen() {
         <Text style={styles.bullet}>• Phase modulation: psi(t) = pi(1 + d sin(2pi[omega t + F S(t)] + q))</Text>
         <Text style={styles.bullet}>• Time-varying SMR: S(t) = mu + r sin(p + 2pi nu t)</Text>
         <Text style={styles.bullet}>• Octave distance: F = log2(freq / tinnitusFreq)</Text>
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.sectionTitle}>LINTS settings in app</Text>
+        <Text style={styles.bullet}>• Narrowband noise center set relative to tinnitus pitch.</Text>
+        <Text style={styles.bullet}>• Default bandwidth is 1 octave.</Text>
+        <Text style={styles.bullet}>• Intensity control follows near-threshold fitting range (-4 to +6 dB SL).</Text>
+        <Text style={styles.bullet}>• Optional amplitude modulation is provided in advanced controls.</Text>
       </View>
 
       <View style={styles.card}>

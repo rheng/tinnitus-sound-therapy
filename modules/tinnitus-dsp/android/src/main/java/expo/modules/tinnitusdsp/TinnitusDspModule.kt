@@ -25,8 +25,10 @@ import kotlin.random.Random
 private enum class ModType { AM, PM }
 private enum class Side { BOTH, LEFT, RIGHT }
 private enum class SpectralProfile { FLAT, PINK }
+private enum class TherapyMethod { DECORR, LINTS }
 
 private data class DspSettings(
+  val therapyMethod: TherapyMethod = TherapyMethod.DECORR,
   val tinnitusFreq: Double = 8000.0,
   val modType: ModType = ModType.AM,
   val modDepth: Double = 1.0,
@@ -37,7 +39,12 @@ private data class DspSettings(
   val smrVariability: Double = 3.0,
   val smrRateOfChange: Double = 0.125,
   val temporalModRate: Double = 1.0,
-  val spectralProfile: SpectralProfile = SpectralProfile.FLAT
+  val spectralProfile: SpectralProfile = SpectralProfile.FLAT,
+  val lintsCenterOffsetOctaves: Double = -0.5,
+  val lintsBandwidthOctaves: Double = 1.0,
+  val lintsIntensityDbSl: Double = 2.0,
+  val lintsAmplitudeModRate: Double = 40.0,
+  val lintsAmplitudeModDepth: Double = 0.0
 ) {
   companion object {
     fun from(map: Map<String, Any?>): DspSettings {
@@ -54,6 +61,11 @@ private data class DspSettings(
       }
 
       val modType = if (readString("modType", "am") == "pm") ModType.PM else ModType.AM
+      val therapyMethod = if (readString("therapyMethod", "decorr") == "lints") {
+        TherapyMethod.LINTS
+      } else {
+        TherapyMethod.DECORR
+      }
       val side = when (readString("side", "both")) {
         "left" -> Side.LEFT
         "right" -> Side.RIGHT
@@ -66,6 +78,7 @@ private data class DspSettings(
       }
 
       return DspSettings(
+        therapyMethod = therapyMethod,
         tinnitusFreq = clamp(readDouble("tinnitusFreq", 8000.0), 1000.0, 14000.0),
         modType = modType,
         modDepth = clamp(readDouble("modDepth", 1.0), 0.0, 1.0),
@@ -76,9 +89,53 @@ private data class DspSettings(
         smrVariability = clamp(readDouble("smrVariability", 3.0), 0.0, 5.0),
         smrRateOfChange = clamp(readDouble("smrRateOfChange", 0.125), 0.05, 0.5),
         temporalModRate = clamp(readDouble("temporalModRate", 1.0), 0.5, 2.0),
-        spectralProfile = profile
+        spectralProfile = profile,
+        lintsCenterOffsetOctaves = clamp(readDouble("lintsCenterOffsetOctaves", -0.5), -1.0, 1.0),
+        lintsBandwidthOctaves = clamp(readDouble("lintsBandwidthOctaves", 1.0), 0.25, 2.5),
+        lintsIntensityDbSl = clamp(readDouble("lintsIntensityDbSl", 2.0), -4.0, 6.0),
+        lintsAmplitudeModRate = clamp(readDouble("lintsAmplitudeModRate", 40.0), 0.1, 100.0),
+        lintsAmplitudeModDepth = clamp(readDouble("lintsAmplitudeModDepth", 0.0), 0.0, 1.0)
       )
     }
+  }
+}
+
+private class BiquadBandPass {
+  private var b0 = 1.0
+  private var b1 = 0.0
+  private var b2 = 0.0
+  private var a1 = 0.0
+  private var a2 = 0.0
+  private var z1 = 0.0
+  private var z2 = 0.0
+
+  fun configure(sampleRate: Double, centerHz: Double, q: Double) {
+    val omega = 2.0 * PI * centerHz / sampleRate
+    val cosW = cos(omega)
+    val sinW = sin(omega)
+    val alpha = sinW / (2.0 * q)
+
+    val rawB0 = alpha
+    val rawB1 = 0.0
+    val rawB2 = -alpha
+    val rawA0 = 1.0 + alpha
+    val rawA1 = -2.0 * cosW
+    val rawA2 = 1.0 - alpha
+
+    b0 = rawB0 / rawA0
+    b1 = rawB1 / rawA0
+    b2 = rawB2 / rawA0
+    a1 = rawA1 / rawA0
+    a2 = rawA2 / rawA0
+    z1 = 0.0
+    z2 = 0.0
+  }
+
+  fun process(input: Double): Double {
+    val out = b0 * input + z1
+    z1 = b1 * input - a1 * out + z2
+    z2 = b2 * input - a2 * out
+    return out
   }
 }
 
@@ -110,18 +167,23 @@ private class DecorrelateSynth {
   private var intensity = DoubleArray(0)
   private var norm = 0.0
   private var tonePhase = 0.0
+  private var lintsAmPhase = 0.0
+  private val lintsFilterA = BiquadBandPass()
+  private val lintsFilterB = BiquadBandPass()
 
   fun initialize(sampleRate: Double) {
     this.sampleRate = sampleRate
     segmentSamples = max(1, (segmentSeconds * sampleRate).roundToInt())
     rampSamples = max(1, (rampSeconds * sampleRate).roundToInt())
     newSegment()
+    configureLintsFilters()
   }
 
   fun updateSettings(next: DspSettings) {
     settings = next
     segmentSample = 0
     newSegment()
+    configureLintsFilters()
   }
 
   fun renderInterleaved(buffer: FloatArray, frames: Int) {
@@ -140,6 +202,11 @@ private class DecorrelateSynth {
         buffer[index] = out
         buffer[index + 1] = out
       }
+      return
+    }
+
+    if (settings.therapyMethod == TherapyMethod.LINTS) {
+      renderLints(buffer, frames, gain)
       return
     }
 
@@ -206,6 +273,38 @@ private class DecorrelateSynth {
 
       segmentSample += 1
       globalSample += 1
+    }
+  }
+
+  private fun renderLints(buffer: FloatArray, frames: Int, gain: Double) {
+    val amPhaseInc = twoPi * settings.lintsAmplitudeModRate / sampleRate
+    val baseLevel = 0.03 * 10.0.pow(settings.lintsIntensityDbSl / 20.0) * gain
+
+    for (i in 0 until frames) {
+      val white = Random.nextDouble(-1.0, 1.0)
+      val filtered = lintsFilterB.process(lintsFilterA.process(white))
+      val am = 1.0 + settings.lintsAmplitudeModDepth * sin(lintsAmPhase)
+      lintsAmPhase += amPhaseInc
+      if (lintsAmPhase > twoPi) {
+        lintsAmPhase -= twoPi
+      }
+
+      val out = clamp(filtered * baseLevel * am, -0.95, 0.95).toFloat()
+      val index = i * 2
+      when (settings.side) {
+        Side.BOTH -> {
+          buffer[index] = out
+          buffer[index + 1] = out
+        }
+        Side.LEFT -> {
+          buffer[index] = out
+          buffer[index + 1] = 0f
+        }
+        Side.RIGHT -> {
+          buffer[index] = 0f
+          buffer[index + 1] = out
+        }
+      }
     }
   }
 
@@ -287,6 +386,24 @@ private class DecorrelateSynth {
 
   private fun log2(value: Double): Double {
     return ln(value) / ln(2.0)
+  }
+
+  private fun configureLintsFilters() {
+    val nyquist = sampleRate * 0.5
+    val centerTarget = settings.tinnitusFreq * 2.0.pow(settings.lintsCenterOffsetOctaves)
+    val center = clamp(centerTarget, 250.0, min(10_000.0, nyquist * 0.85))
+
+    val halfBandwidth = settings.lintsBandwidthOctaves / 2.0
+    var low = center / 2.0.pow(halfBandwidth)
+    var high = center * 2.0.pow(halfBandwidth)
+
+    low = clamp(low, 80.0, nyquist * 0.8)
+    high = clamp(high, low + 50.0, nyquist * 0.95)
+
+    val bandwidthHz = max(50.0, high - low)
+    val q = clamp(center / bandwidthHz, 0.2, 20.0)
+    lintsFilterA.configure(sampleRate, center, q)
+    lintsFilterB.configure(sampleRate, center, q)
   }
 }
 
