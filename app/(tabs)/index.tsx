@@ -9,6 +9,7 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { nativeDecorrEngine } from '@/lib/audio/native-decorr-engine';
 import { TherapySettings, WebDecorrEngine } from '@/lib/audio/web-decorr-engine';
@@ -255,29 +256,53 @@ export default function HomeScreen() {
   const engineModeRef = useRef<'none' | 'session' | 'guide'>('none');
 
   useEffect(() => {
-    if (Platform.OS !== 'web') {
-      setIsLoaded(true);
-      return;
-    }
+    let cancelled = false;
 
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        setSettings(sanitizeSettings(JSON.parse(raw)));
+    const loadSettings = async () => {
+      try {
+        const raw =
+          Platform.OS === 'web'
+            ? window.localStorage.getItem(STORAGE_KEY)
+            : await AsyncStorage.getItem(STORAGE_KEY);
+        if (raw && !cancelled) {
+          setSettings(sanitizeSettings(JSON.parse(raw)));
+        }
+      } catch {
+        // Ignore corrupted local settings and use defaults.
+      } finally {
+        if (!cancelled) {
+          setIsLoaded(true);
+        }
       }
-    } catch {
-      // Ignore corrupted local settings and use defaults.
-    } finally {
-      setIsLoaded(true);
-    }
+    };
+
+    void loadSettings();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    if (!isLoaded || Platform.OS !== 'web') {
+    if (!isLoaded) {
       return;
     }
 
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    const persistSettings = async () => {
+      try {
+        const serialized = JSON.stringify(settings);
+        if (Platform.OS === 'web') {
+          window.localStorage.setItem(STORAGE_KEY, serialized);
+          return;
+        }
+
+        await AsyncStorage.setItem(STORAGE_KEY, serialized);
+      } catch {
+        // Ignore storage failures and keep the in-memory settings active.
+      }
+    };
+
+    void persistSettings();
   }, [isLoaded, settings]);
 
   useEffect(() => {
@@ -344,6 +369,26 @@ export default function HomeScreen() {
 
   const applySetting = <K extends keyof TherapySettings>(key: K, value: TherapySettings[K]) => {
     setSettings((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const resetSettings = async () => {
+    if (showLintsGuide || guideTrialEndsAt) {
+      await stopGuideTrial();
+      setShowLintsGuide(false);
+    }
+
+    setShowAdvanced(false);
+    setLintsGuideStage('center');
+    setCenterTrialIndex(0);
+    setIntensityTrialIndex(0);
+    setCenterRatings(LINTS_CENTER_SWEEP.map(() => 0));
+    setIntensityRatings(LINTS_INTENSITY_SWEEP.map(() => 0));
+    setGuideCenterOffset(-0.5);
+    setGuideIntensityDbSl(2);
+    setGuideTrialEndsAt(null);
+    setGuideClockMs(Date.now());
+    setSettings(DEFAULT_SETTINGS);
+    setStatus('Settings reset to defaults.');
   };
 
   const stopAudioEngine = async () => {
@@ -718,9 +763,14 @@ export default function HomeScreen() {
         </View>
 
         <View style={styles.card}>
-          <View style={styles.cardHeaderText}>
-            <Text style={styles.cardTitle}>Sound settings</Text>
-            <Text style={styles.muted}>Choose either de-correlation or LINTS narrowband-noise therapy.</Text>
+          <View style={styles.cardHeaderRow}>
+            <View style={styles.cardHeaderText}>
+              <Text style={styles.cardTitle}>Sound settings</Text>
+              <Text style={styles.muted}>Choose either de-correlation or LINTS narrowband-noise therapy.</Text>
+            </View>
+            <Pressable onPress={() => void resetSettings()} style={styles.guideGhostButton}>
+              <Text style={styles.guideGhostButtonText}>Reset defaults</Text>
+            </Pressable>
           </View>
 
           <View style={[styles.fieldsGrid, isWide && styles.fieldsGridWide]}>
