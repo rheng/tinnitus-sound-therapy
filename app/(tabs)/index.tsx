@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { nativeDecorrEngine } from '@/lib/audio/native-decorr-engine';
 import { TherapySettings, WebDecorrEngine } from '@/lib/audio/web-decorr-engine';
@@ -61,7 +62,7 @@ function sanitizeSettings(value: unknown): TherapySettings {
     modDepth: clampNumber(raw.modDepth, 0, 1, 1),
     side: raw.side === 'left' || raw.side === 'right' ? raw.side : 'both',
     volume: clampNumber(raw.volume, 0, 100, 50),
-    diagnosticTone: !!raw.diagnosticTone,
+    diagnosticTone: false,
     sessionMinutes: clampNumber(raw.sessionMinutes, 5, 120, 60),
     smrMean: clampNumber(raw.smrMean, 1, 8, 4.5),
     smrVariability: clampNumber(raw.smrVariability, 0, 5, 3),
@@ -644,9 +645,6 @@ export default function HomeScreen() {
       return;
     }
 
-    if (settings.diagnosticTone) {
-      setStatus(Platform.OS === 'web' ? 'Audio engine: 440 Hz test tone' : 'Audio engine: 440 Hz test tone (native)');
-    }
     startMsRef.current = Date.now();
     setClockMs(Date.now());
     setIsPlaying(true);
@@ -663,6 +661,25 @@ export default function HomeScreen() {
         }
       }, 1000);
     }
+  };
+
+  const pauseSession = async () => {
+    if (!isPlaying) {
+      return;
+    }
+
+    if (engineModeRef.current === 'session') {
+      await stopAudioEngine();
+    }
+
+    const nextElapsedMs =
+      startMsRef.current ? accruedMs + (Date.now() - startMsRef.current) : accruedMs;
+
+    startMsRef.current = null;
+    setAccruedMs(nextElapsedMs);
+    setClockMs(Date.now());
+    setIsPlaying(false);
+    setStatus('Audio engine: paused');
   };
 
   const stopSession = async () => {
@@ -690,30 +707,22 @@ export default function HomeScreen() {
         : 0;
 
   return (
-    <View style={styles.screen}>
+    <SafeAreaView style={styles.screen} edges={['top']}>
       <View style={styles.background} pointerEvents="none">
         <View style={[styles.orb, styles.orbA]} />
         <View style={[styles.orb, styles.orbB]} />
         <View style={[styles.orb, styles.orbC]} />
       </View>
 
-      <ScrollView contentContainerStyle={styles.container}>
-        <View style={styles.heroCard}>
-          <Text style={styles.eyebrow}>Daily sound therapy</Text>
-          <Text style={styles.heroTitle}>Tinnitus Sound Therapy</Text>
-          <Text style={styles.heroSub}>
-            A research-inspired listening tool with two protocols: cross-frequency de-correlation and
-            LINTS (low-intensity narrowband noise). Use headphones and keep volume comfortable.
-          </Text>
-        </View>
-
+      <ScrollView contentContainerStyle={styles.container} contentInsetAdjustmentBehavior="automatic">
         <View style={styles.card}>
-          <View style={styles.cardHeaderRow}>
+          <View style={[styles.cardHeaderRow, styles.sessionHeaderRow]}>
             <View style={styles.cardHeaderText}>
               <Text style={styles.cardTitle}>Session</Text>
-              <Text style={styles.muted}>Track today&apos;s listening time.</Text>
             </View>
-            <Text style={styles.statusPill}>{status}</Text>
+            <Text style={[styles.statusPill, styles.sessionStatusPill]}>
+              {status}
+            </Text>
           </View>
 
           <View style={styles.timerRow}>
@@ -728,24 +737,14 @@ export default function HomeScreen() {
           <View style={[styles.controlWrap, isWide && styles.controlWrapWide]}>
             <View style={styles.controlFull}>
               <View style={styles.buttonRow}>
-                <Pressable onPress={startSession} style={[styles.actionButton, styles.primaryButton]}>
-                  <Text style={styles.primaryButtonText}>Start</Text>
+                <Pressable
+                  onPress={isPlaying ? () => void pauseSession() : () => void startSession()}
+                  style={[styles.actionButton, styles.primaryButton]}>
+                  <Text style={styles.primaryButtonText}>{isPlaying ? 'Pause' : 'Start'}</Text>
                 </Pressable>
                 <Pressable onPress={stopSession} style={[styles.actionButton, styles.ghostButton]}>
                   <Text style={styles.ghostButtonText}>Stop</Text>
                 </Pressable>
-              </View>
-
-              <View style={styles.modeRow}>
-                <Text style={styles.fieldLabel}>Output mode</Text>
-                <SegmentedControl
-                  value={settings.diagnosticTone ? 'test' : 'therapy'}
-                  onChange={(value) => applySetting('diagnosticTone', value === 'test')}
-                  options={[
-                    { value: 'therapy', label: 'Therapy DSP' },
-                    { value: 'test', label: '440 Hz test' },
-                  ]}
-                />
               </View>
             </View>
 
@@ -763,16 +762,6 @@ export default function HomeScreen() {
         </View>
 
         <View style={styles.card}>
-          <View style={styles.cardHeaderRow}>
-            <View style={styles.cardHeaderText}>
-              <Text style={styles.cardTitle}>Sound settings</Text>
-              <Text style={styles.muted}>Choose either de-correlation or LINTS narrowband-noise therapy.</Text>
-            </View>
-            <Pressable onPress={() => void resetSettings()} style={styles.guideGhostButton}>
-              <Text style={styles.guideGhostButtonText}>Reset defaults</Text>
-            </Pressable>
-          </View>
-
           <View style={[styles.fieldsGrid, isWide && styles.fieldsGridWide]}>
             <View style={styles.fieldCell}>
               <Text style={styles.fieldLabel}>Therapy method</Text>
@@ -1095,6 +1084,10 @@ export default function HomeScreen() {
               )
             ) : null}
           </View>
+
+          <Pressable onPress={() => void resetSettings()} style={styles.resetButton}>
+            <Text style={styles.guideGhostButtonText}>Reset defaults</Text>
+          </Pressable>
         </View>
 
         <View style={styles.card}>
@@ -1112,12 +1105,12 @@ export default function HomeScreen() {
           </Text>
         </View>
       </ScrollView>
-    </View>
+    </SafeAreaView>
   );
 }
 
 const colors = {
-  bg: '#f6f2eb',
+  bg: '#ebe2d5',
   surface: 'rgba(255, 255, 255, 0.88)',
   surfaceStrong: 'rgba(255, 255, 255, 0.97)',
   text: '#1b1a17',
@@ -1167,35 +1160,6 @@ const styles = StyleSheet.create({
     paddingBottom: 80,
     gap: 20,
   },
-  heroCard: {
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surfaceStrong,
-    padding: 24,
-  },
-  eyebrow: {
-    textTransform: 'uppercase',
-    letterSpacing: 3,
-    fontSize: 11,
-    color: colors.primary,
-    marginBottom: 10,
-    fontWeight: '700',
-  },
-  heroTitle: {
-    fontSize: 38,
-    lineHeight: 42,
-    color: colors.text,
-    marginBottom: 12,
-    fontFamily: Platform.select({ ios: 'Georgia', android: 'serif', default: 'serif' }),
-    fontWeight: '700',
-  },
-  heroSub: {
-    color: colors.muted,
-    fontSize: 16,
-    lineHeight: 24,
-    maxWidth: 780,
-  },
   card: {
     borderRadius: 20,
     borderWidth: 1,
@@ -1209,6 +1173,11 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'flex-start',
     gap: 12,
+  },
+  sessionHeaderRow: {
+    flexDirection: 'column',
+    justifyContent: 'flex-start',
+    gap: 8,
   },
   cardHeaderText: {
     gap: 4,
@@ -1228,12 +1197,17 @@ const styles = StyleSheet.create({
   statusPill: {
     color: colors.primaryDark,
     backgroundColor: 'rgba(11, 111, 106, 0.12)',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
     borderRadius: 999,
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 11,
+    lineHeight: 15,
     flexShrink: 1,
+    maxWidth: '65%',
+  },
+  sessionStatusPill: {
+    alignSelf: 'flex-start',
+    maxWidth: '100%',
   },
   timerRow: {
     flexDirection: 'row',
@@ -1271,10 +1245,6 @@ const styles = StyleSheet.create({
   },
   controlFull: {
     flex: 1,
-  },
-  modeRow: {
-    gap: 8,
-    marginTop: 12,
   },
   buttonRow: {
     flexDirection: 'row',
@@ -1468,6 +1438,16 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(11, 111, 106, 0.3)',
     backgroundColor: 'transparent',
+  },
+  resetButton: {
+    alignSelf: 'flex-start',
+    borderRadius: 999,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(11, 111, 106, 0.3)',
+    backgroundColor: 'transparent',
+    marginTop: 4,
   },
   guideGhostButtonText: {
     color: colors.primaryDark,
